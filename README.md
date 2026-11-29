@@ -1,6 +1,6 @@
 # ProbeBeacon
 
-**ProbeBeacon** is a free, open-source **macOS Bluetooth meat thermometer app**: connect **MEATER**, **ThermoWorks BlueDOT**, **Thermapen Blue**, **Inkbird iBBQ**, and other BLE probes, stream live temps, track cooks, share a **public BBQ thermometer dashboard**, and get target alarms on your Mac or iPhone (ntfy).
+**ProbeBeacon** is a free, open-source **macOS Bluetooth meat thermometer app**: connect **MEATER**, **ThermoWorks BlueDOT**, **Thermapen Blue**, **Inkbird iBBQ**, **Chef iQ Sense**, and other BLE probes, stream live temps, track cooks, share a **public BBQ thermometer dashboard**, and get target alarms on your Mac or iPhone (ntfy).
 
 ## Supported Bluetooth thermometers
 
@@ -10,6 +10,7 @@
 | [MEATER](https://www.meater.com/) / MEATER+ / MEATER 2 | MEATER | Name `MEATER`, service `A75CC7FC-…` |
 | [Thermapen Blue](https://www.thermoworks.com/thermapen-blue/) (ETI) | Thermapen Blue | Name `Thermapen`; press **Transfer** to send readings |
 | [Inkbird iBBQ](https://inkbird.com/) / IBT-2x / 4x / 6x / 8x | Inkbird iBBQ | Names like `iBBQ`, `Inkbird`, `IBT-`; service `FFF0` |
+| [Chef iQ Sense](https://chefiq.com/products/iq-sense) / CQ60 | Chef iQ Sense | BLE name `CQ60`; food and ambient from advertisements |
 | Other BLE cooking probes | **Auto-detect** | Thermometer-like name or GATT; infers payload shape (see [profiles/README.md](profiles/README.md)) |
 
 **Auto-detect** tries standard BLE **Health Thermometer** (`0x1809`), common vendor characteristics, and ranked heuristics (scaled integers, floats, MEATER/Inkbird layouts) and locks onto a plausible food-temp stream.
@@ -105,6 +106,7 @@ See `examples/`.
 | Wrong or no temperature | **Settings → Probes → Driver** — pick the correct brand; Thermapen needs **Transfer** |
 | MEATER not found | Wake probe; choose **MEATER** driver when pairing |
 | Inkbird not streaming | Ensure probes are seated; use **Inkbird iBBQ** driver |
+| Chef iQ Sense shows no temperature | Take the probe off the Smart Hub and keep it in Bluetooth range of the Mac. The hub’s Wi‑Fi link is not used. Choose **Chef iQ Sense** (or Auto-detect). |
 | Bluetooth prompt every rebuild | Use release DMG or `./build-manager.sh`; allow once in System Settings |
 | Public page empty | Token must match server; app running + probe connected |
 

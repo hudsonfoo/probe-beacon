@@ -1107,6 +1107,8 @@ private final class ProbeSlot {
     var lastRaw: Int32?
     var lastRSSI: Int?
     var lastUpdated: Date?
+    var ambientFahrenheit: Double?
+    var batteryPercent: Int?
     var highAlertSent = false
     var lowAlertSent = false
     var targetAlarmSent = false
@@ -1125,6 +1127,8 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
     @Published var connectionState = "connecting"
     @Published var detailLine = "Starting…"
     @Published var lastTemperature: Double?
+    @Published var ambientTemperatureF: Double?
+    @Published var probeBatteryPercent: Int?
     @Published var lastRaw: Int32?
     @Published var lastRSSI: Int?
     @Published var sessionMin: Double?
@@ -1149,6 +1153,8 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
     private var pairingBaselineUUIDs: Set<String> = []
     private var pairingTimeoutWorkItem: DispatchWorkItem?
     @Published var pairingPreferredProfile: ThermometerProfileID = .autoDetect
+    private var advertisementScanTimer: Timer?
+    private var advertisementRefreshSuspended = false
     private let broadcaster = Broadcaster()
     private var targetAlarmSnoozeUntil: Date?
     private var pulsePhase = false
@@ -1161,6 +1167,12 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
 
     var displayValue: Double? {
         guard let f = lastTemperature else { return nil }
+        if prefs.useCelsius { return (f - 32) * 5 / 9 }
+        return f
+    }
+
+    var ambientDisplayValue: Double? {
+        guard let f = ambientTemperatureF else { return nil }
         if prefs.useCelsius { return (f - 32) * 5 / 9 }
         return f
     }
@@ -1281,7 +1293,8 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
     private func looksLikeThermometer(name: String, advertisementServiceUUIDs: [CBUUID]) -> Bool {
         let n = name.lowercased()
         if n.contains("therm") || n.contains("meat") || n.contains("ink") || n.contains("bbq")
-            || n.contains("bluedot") || n.contains("ibt") || n.contains("idt") || n.contains("dot") {
+            || n.contains("bluedot") || n.contains("ibt") || n.contains("idt") || n.contains("dot")
+            || n.contains("cq60") || n.contains("cq50") || n.contains("cq30") || n.contains("chefiq") {
             return true
         }
         for s in advertisementServiceUUIDs {
@@ -1405,6 +1418,7 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
         saveAll()
         refreshProbeSummaries()
         syncPublishedFromActiveProbe()
+        ensureAdvertisementRefresh()
         beginConnectionAttempt()
     }
 
@@ -1438,7 +1452,8 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
         scanningForMoreProbes = false
         probePairingPresented = false
         probePairingSucceeded = false
-        if let manager, allSlotsConnected() { manager.stopScan() }
+        stopScanIfIdle()
+        ensureAdvertisementRefresh()
     }
 
     func retryProbePairing() {
@@ -1454,7 +1469,7 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
                 guard let self, self.probePairingPresented, !self.probePairingSucceeded else { return }
                 self.scanningForMoreProbes = false
                 self.probePairingStatus = "No new thermometer found yet."
-                self.manager?.stopScan()
+                self.stopScanIfIdle()
             }
         }
         pairingTimeoutWorkItem = work
@@ -1463,9 +1478,10 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
 
     private func beginScanForAdditionalProbe() {
         scanningForMoreProbes = true
+        advertisementRefreshSuspended = false
         detailLine = "Scanning for another probe…"
-        guard let manager, manager.state == .poweredOn else { return }
-        manager.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        startBleScan()
+        ensureAdvertisementRefresh()
     }
 
     private func markProbePairingFound(peripheral: CBPeripheral, name: String) {
@@ -1488,7 +1504,8 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
         probePairingStatus = "\(label) is ready to use."
         saveAll()
         refreshProbeSummaries()
-        if let manager, allSlotsConnected() { manager.stopScan() }
+        stopScanIfIdle()
+        ensureAdvertisementRefresh()
     }
 
     private func ensureProbeSlotsFromPrefs() {
@@ -1546,14 +1563,35 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
     private func applyPublished(from slot: ProbeSlot) {
         connectionState = slot.connectionState
         lastTemperature = slot.lastTemperature
+        ambientTemperatureF = slot.ambientFahrenheit
+        probeBatteryPercent = slot.batteryPercent
         lastRaw = slot.lastRaw
         lastRSSI = slot.lastRSSI
         lastUpdated = slot.lastUpdated
         if slot.connectionState == "connected", slot.lastTemperature != nil {
-            detailLine = "Live · \(displayName(forProbeUUID: slot.uuid))"
+            detailLine = liveDetail(for: slot)
         } else if slot.connectionState == "connecting" {
-            detailLine = "Connecting \(displayName(forProbeUUID: slot.uuid))…"
+            let name = displayName(forProbeUUID: slot.uuid)
+            if profileId(forProbeUUID: slot.uuid) == .chefIqSense {
+                detailLine = "Listening for \(name)…"
+            } else {
+                detailLine = "Connecting \(name)…"
+            }
         }
+    }
+
+    private func liveDetail(for slot: ProbeSlot) -> String {
+        var parts = ["Live · \(displayName(forProbeUUID: slot.uuid))"]
+        if profileId(forProbeUUID: slot.uuid) == .chefIqSense {
+            if let ambient = slot.ambientFahrenheit {
+                let shown = prefs.useCelsius ? (ambient - 32) * 5 / 9 : ambient
+                parts.append(String(format: "ambient %.0f%@", shown, unitSymbol))
+            }
+            if let battery = slot.batteryPercent {
+                parts.append("\(battery)% battery")
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func activeCookSessionIndex(forProbe uuid: String) -> Int? {
@@ -1688,6 +1726,7 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
     }
 
     func reconnect() {
+        advertisementRefreshSuspended = false
         for slot in probeSlots.values {
             slot.reconnectWorkItem?.cancel()
             if let p = slot.peripheral, let manager { manager.cancelPeripheralConnection(p) }
@@ -1702,6 +1741,9 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
     }
 
     func disconnectManual() {
+        advertisementRefreshSuspended = true
+        advertisementScanTimer?.invalidate()
+        advertisementScanTimer = nil
         for slot in probeSlots.values {
             slot.reconnectWorkItem?.cancel()
             if let p = slot.peripheral, let manager { manager.cancelPeripheralConnection(p) }
@@ -1781,6 +1823,14 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
               let id = UUID(uuidString: uuid)
         else { return }
         let slot = ensureSlot(for: uuid)
+        if profileId(forProbeUUID: uuid) == .chefIqSense {
+            slot.connectionState = chefIqReadingIsFresh(slot) ? "connected" : "connecting"
+            startBleScan()
+            ensureAdvertisementRefresh()
+            refreshProbeSummaries()
+            syncPublishedFromActiveProbe()
+            return
+        }
         if slot.peripheral != nil, slot.connectionState == "connected" { return }
         if let p = manager.retrievePeripherals(withIdentifiers: [id]).first {
             slot.peripheral = p
@@ -1794,6 +1844,7 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
 
     private func beginConnectionAttempt() {
         guard let manager, manager.state == .poweredOn else { return }
+        advertisementRefreshSuspended = false
         connectionState = "connecting"
         ensureProbeSlotsFromPrefs()
 
@@ -1803,13 +1854,99 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
             for uuid in prefs.savedProbeUUIDs {
                 connectProbe(uuid: uuid)
             }
-            if !allSlotsConnected() {
-                manager.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+            if shouldKeepBleScan {
+                startBleScan()
             }
+            ensureAdvertisementRefresh()
             return
         }
         detailLine = "Scanning for thermometers…"
-        manager.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        startBleScan()
+        ensureAdvertisementRefresh()
+    }
+
+    private func chefIqReadingIsFresh(_ slot: ProbeSlot) -> Bool {
+        guard slot.lastTemperature != nil, let updated = slot.lastUpdated else { return false }
+        return Date().timeIntervalSince(updated) < 25
+    }
+
+    private var tracksChefIqAdvertisements: Bool {
+        prefs.savedProbeUUIDs.contains { profileId(forProbeUUID: $0) == .chefIqSense }
+    }
+
+    private var shouldRefreshAdvertisementScan: Bool {
+        if advertisementRefreshSuspended { return false }
+        if tracksChefIqAdvertisements { return true }
+        if probePairingPresented,
+           pairingPreferredProfile == .chefIqSense || pairingPreferredProfile == .autoDetect {
+            return true
+        }
+        return false
+    }
+
+    private var shouldKeepBleScan: Bool {
+        if advertisementRefreshSuspended { return false }
+        if probePairingPresented || scanningForMoreProbes { return true }
+        if tracksChefIqAdvertisements { return true }
+        return !allSlotsConnected()
+    }
+
+    private func startBleScan() {
+        guard let manager, manager.state == .poweredOn else { return }
+        manager.scanForPeripherals(
+            withServices: nil,
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: shouldRefreshAdvertisementScan]
+        )
+    }
+
+    private func stopScanIfIdle() {
+        guard !shouldKeepBleScan else { return }
+        manager?.stopScan()
+    }
+
+    /// macOS coalesces duplicate advertisements, so a Chef iQ probe would otherwise report one reading.
+    private func ensureAdvertisementRefresh() {
+        let needed = shouldRefreshAdvertisementScan
+        if !needed {
+            advertisementScanTimer?.invalidate()
+            advertisementScanTimer = nil
+            return
+        }
+        guard advertisementScanTimer == nil else { return }
+        advertisementScanTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshAdvertisementScan()
+            }
+        }
+    }
+
+    private func refreshAdvertisementScan() {
+        guard shouldRefreshAdvertisementScan, let manager, manager.state == .poweredOn else {
+            advertisementScanTimer?.invalidate()
+            advertisementScanTimer = nil
+            return
+        }
+        manager.stopScan()
+        startBleScan()
+        markStaleChefIqProbes()
+    }
+
+    private func markStaleChefIqProbes() {
+        let cutoff = Date().addingTimeInterval(-25)
+        var changed = false
+        for uuid in prefs.savedProbeUUIDs where profileId(forProbeUUID: uuid) == .chefIqSense {
+            guard let slot = probeSlots[uuid], slot.connectionState == "connected" else { continue }
+            guard let updated = slot.lastUpdated, updated < cutoff else { continue }
+            slot.connectionState = "disconnected"
+            changed = true
+            if uuid == prefs.resolvedActiveProbeUUID {
+                detailLine = "iQ Sense probe is quiet. Keep it off the hub and near this Mac."
+            }
+        }
+        if changed {
+            refreshProbeSummaries()
+            syncPublishedFromActiveProbe()
+        }
     }
 
     func rememberDiscoveredProbe(_ peripheral: CBPeripheral, name: String, profileId: ThermometerProfileID) {
@@ -1893,10 +2030,41 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
             let uuid = p.identifier.uuidString
             let name = p.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? ""
             let advServices = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+            let manufacturer = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
+            let chefKind = manufacturer.flatMap { ChefIqAdvertisements.classify(manufacturerData: $0, localName: name) }
             let savedSet = Set(prefs.savedProbeUUIDs)
             let isKnown = savedSet.contains(uuid)
             let allowNew = scanningForMoreProbes || prefs.savedProbeUUIDs.isEmpty
+
+            if let chefKind {
+                switch chefKind {
+                case .hub:
+                    noteChefIqHub()
+                    return
+                case .probe(let reading):
+                    guard shouldAdoptChefIqProbe(uuid: uuid, isKnown: isKnown, allowNew: allowNew) else { return }
+                    adoptChefIqProbe(p, name: name, rssi: rssi.intValue, reading: reading, central: central)
+                    return
+                }
+            }
+
+            if name.lowercased().contains("iq sense") {
+                noteChefIqHub()
+                return
+            }
+
             let preferred = probePairingPresented ? pairingPreferredProfile : nil
+            if probePairingPresented, pairingPreferredProfile == .chefIqSense {
+                let nameIsProbe = ThermometerProfileRegistry.inferProfile(
+                    peripheralName: name,
+                    advertisementServiceUUIDs: advServices,
+                    preferred: nil
+                ) == .chefIqSense
+                guard nameIsProbe || (isKnown && profileId(forProbeUUID: uuid) == .chefIqSense) else { return }
+                adoptChefIqProbe(p, name: name, rssi: rssi.intValue, reading: nil, central: central)
+                return
+            }
+
             let inferred = ThermometerProfileRegistry.inferProfile(
                 peripheralName: name,
                 advertisementServiceUUIDs: advServices,
@@ -1913,6 +2081,11 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
                 return inferred
             }()
 
+            if assignedProfile == .chefIqSense {
+                adoptChefIqProbe(p, name: name, rssi: rssi.intValue, reading: nil, central: central)
+                return
+            }
+
             let slot = ensureSlot(for: uuid)
             slot.lastRSSI = rssi.intValue
             let isNewProbe = !pairingBaselineUUIDs.contains(uuid)
@@ -1923,7 +2096,7 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
 
             if slot.peripheral?.identifier == p.identifier, slot.connectionState == "connected" {
                 refreshProbeSummaries()
-                if allSlotsConnected(), !scanningForMoreProbes { central.stopScan() }
+                stopScanIfIdle()
                 return
             }
             slot.peripheral = p
@@ -1933,9 +2106,88 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
             central.connect(p, options: nil)
             refreshProbeSummaries()
             syncPublishedFromActiveProbe()
-
-            if allSlotsConnected(), !scanningForMoreProbes { central.stopScan() }
+            stopScanIfIdle()
         }
+    }
+
+    private func shouldAdoptChefIqProbe(uuid: String, isKnown: Bool, allowNew: Bool) -> Bool {
+        if isKnown {
+            let profile = profileId(forProbeUUID: uuid)
+            return profile == .chefIqSense || profile == .autoDetect
+        }
+        guard allowNew else { return false }
+        if probePairingPresented {
+            return pairingPreferredProfile == .chefIqSense || pairingPreferredProfile == .autoDetect
+        }
+        return true
+    }
+
+    private func noteChefIqHub() {
+        guard probePairingPresented, !probePairingSucceeded else { return }
+        guard pairingPreferredProfile == .chefIqSense || pairingPreferredProfile == .autoDetect else { return }
+        if probePairingFoundName != nil { return }
+        probePairingStatus = "Found the iQ Sense hub. Take a probe off the charger — temperatures come from the probe."
+    }
+
+    private func adoptChefIqProbe(
+        _ peripheral: CBPeripheral,
+        name: String,
+        rssi: Int,
+        reading: ChefIqProbeReading?,
+        central: CBCentralManager
+    ) {
+        let uuid = peripheral.identifier.uuidString
+        let label = name.isEmpty ? "Chef iQ Sense" : name
+        let isNew = !pairingBaselineUUIDs.contains(uuid)
+        if scanningForMoreProbes, isNew {
+            markProbePairingFound(peripheral: peripheral, name: label)
+            if reading?.foodFahrenheit == nil {
+                probePairingStatus = "Found \(label). Listening for a temperature…"
+            }
+        }
+        rememberDiscoveredProbe(peripheral, name: label, profileId: .chefIqSense)
+        let slot = ensureSlot(for: uuid)
+        slot.lastRSSI = rssi
+        slot.peripheral = peripheral
+        slot.profileId = ThermometerProfileID.chefIqSense.rawValue
+        if peripheral.state == .connecting || peripheral.state == .connected {
+            central.cancelPeripheralConnection(peripheral)
+        }
+        if let reading {
+            if let ambient = reading.ambientFahrenheit { slot.ambientFahrenheit = ambient }
+            if let battery = reading.batteryPercent { slot.batteryPercent = battery }
+            if let food = reading.foodFahrenheit {
+                let changed = slot.lastTemperature != food
+                let due = slot.lastUpdated.map { Date().timeIntervalSince($0) >= 15 } ?? true
+                slot.lastTemperature = food
+                slot.lastRaw = Int32(food.rounded())
+                slot.lastDecodeDetail = reading.detail
+                slot.lastUpdated = Date()
+                slot.connectionState = "connected"
+                if changed || due {
+                    recordReading(food, raw: slot.lastRaw ?? 0, probeUUID: uuid)
+                }
+                if uuid == prefs.resolvedActiveProbeUUID {
+                    withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) {
+                        lastTemperature = food
+                        lastRaw = slot.lastRaw
+                        lastUpdated = slot.lastUpdated
+                    }
+                    postBroadcast(temp: food, raw: slot.lastRaw, device: peripheral)
+                }
+                if probePairingPresented, isNew {
+                    completeProbePairingSuccess(for: uuid)
+                }
+            } else if slot.lastTemperature == nil {
+                slot.connectionState = "connecting"
+            }
+        } else if slot.lastTemperature == nil {
+            slot.connectionState = "connecting"
+        }
+        refreshProbeSummaries()
+        syncPublishedFromActiveProbe()
+        ensureAdvertisementRefresh()
+        stopScanIfIdle()
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
@@ -1956,13 +2208,18 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
             }
             p.discoverServices(nil)
             refreshProbeSummaries()
-            if allSlotsConnected(), !scanningForMoreProbes { central.stopScan() }
+            stopScanIfIdle()
         }
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
         Task { @MainActor in
             let uuid = p.identifier.uuidString
+            if profileId(forProbeUUID: uuid) == .chefIqSense {
+                ensureAdvertisementRefresh()
+                startBleScan()
+                return
+            }
             let slot = ensureSlot(for: uuid)
             slot.connectionState = "disconnected"
             detailLine = error?.localizedDescription ?? "Connection failed"
@@ -1980,6 +2237,15 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
     nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         Task { @MainActor in
             let uuid = p.identifier.uuidString
+            if profileId(forProbeUUID: uuid) == .chefIqSense {
+                let slot = ensureSlot(for: uuid)
+                slot.connectionState = chefIqReadingIsFresh(slot) ? "connected" : (slot.connectionState == "disconnected" ? "disconnected" : "connecting")
+                ensureAdvertisementRefresh()
+                startBleScan()
+                refreshProbeSummaries()
+                syncPublishedFromActiveProbe()
+                return
+            }
             let slot = ensureSlot(for: uuid)
             slot.connectionState = "disconnected"
             if uuid == prefs.resolvedActiveProbeUUID {
@@ -2047,8 +2313,23 @@ final class BluetoothStore: NSObject, ObservableObject, CBCentralManagerDelegate
         prefs.probeProfileIds[uuid] = profile.rawValue
         probeSlots[uuid]?.profileId = profile.rawValue
         probeSlots[uuid]?.gattSetupComplete = false
+        probeSlots[uuid]?.boundCharacteristicUUID = nil
+        probeSlots[uuid]?.lockedHeuristicMethod = nil
         saveAll()
         refreshProbeSummaries()
+        if profile == .chefIqSense {
+            if let p = probeSlots[uuid]?.peripheral {
+                manager?.cancelPeripheralConnection(p)
+            }
+            let slot = probeSlots[uuid]
+            slot?.connectionState = (slot.map(chefIqReadingIsFresh) == true) ? "connected" : "connecting"
+            advertisementRefreshSuspended = false
+            startBleScan()
+            ensureAdvertisementRefresh()
+            syncPublishedFromActiveProbe()
+            return
+        }
+        ensureAdvertisementRefresh()
         if let p = probeSlots[uuid]?.peripheral {
             p.discoverServices(nil)
         } else {
@@ -2883,11 +3164,28 @@ private struct LiveScreen: View {
                     .foregroundStyle(Theme.muted)
                     .padding(.bottom, 12)
                 Spacer()
-                if let updated = store.lastUpdated {
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        Text(updated, style: .relative)
-                            .font(.caption)
-                            .foregroundStyle(Theme.muted)
+                VStack(alignment: .trailing, spacing: 8) {
+                    if let ambient = store.ambientDisplayValue {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("Ambient")
+                                .font(.caption)
+                                .foregroundStyle(Theme.muted)
+                            Text(String(format: "%.0f%@", ambient, store.unitSymbol))
+                                .font(.title2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(Theme.label)
+                            if let battery = store.probeBatteryPercent {
+                                Text("\(battery)% battery")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.muted)
+                            }
+                        }
+                    }
+                    if let updated = store.lastUpdated {
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+                            Text(updated, style: .relative)
+                                .font(.caption)
+                                .foregroundStyle(Theme.muted)
+                        }
                     }
                 }
             }
@@ -3357,9 +3655,15 @@ private struct ProbePairingSheet: View {
                     .foregroundStyle(Theme.muted)
 
                 VStack(alignment: .leading, spacing: 10) {
-                    pairingStep("1", "Power on", "Wake the thermometer (probe button, lid, or charger).")
-                    pairingStep("2", "Stay close", "Keep it within a few feet of this Mac.")
-                    pairingStep("3", "Wait", store.pairingPreferredProfile == .autoDetect
+                    pairingStep("1", "Power on", store.pairingPreferredProfile == .chefIqSense
+                        ? "Take the probe off the Smart Hub. The hub charges it and does not send temperatures."
+                        : "Wake the thermometer (probe button, lid, or charger).")
+                    pairingStep("2", "Stay close", store.pairingPreferredProfile == .chefIqSense
+                        ? "Keep the probe within Bluetooth range of this Mac. Wi‑Fi through the hub is not used."
+                        : "Keep it within a few feet of this Mac.")
+                    pairingStep("3", "Wait", store.pairingPreferredProfile == .chefIqSense
+                        ? "We’ll listen for its temperature broadcast. No Bluetooth connection is required."
+                        : store.pairingPreferredProfile == .autoDetect
                         ? "We’ll connect and infer the temperature format from BLE data."
                         : "We’ll connect when it appears in the scan.")
                 }

@@ -13,13 +13,13 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2.0</string>
+	<string>1.3.0</string>
 	<key>CFBundleVersion</key>
-	<string>3</string>
+	<string>4</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>ProbeBeacon connects to Bluetooth meat thermometers (MEATER, BlueDOT, Inkbird, Thermapen, and others) to show live temperatures.</string>
+	<string>ProbeBeacon connects to Bluetooth meat thermometers (MEATER, BlueDOT, Inkbird, Thermapen, Chef iQ Sense, and others) to show live temperatures.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>Connect to your Bluetooth cooking thermometers.</string>
 </dict>
